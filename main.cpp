@@ -3,12 +3,15 @@
 #include <arpa/inet.h>
 #include <asm-generic/socket.h>
 #include <bits/types/struct_timeval.h>
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <errno.h>
 #include <exception>
 #include <format>
 #include <iostream>
 #include <iterator>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
@@ -49,7 +52,8 @@ template <typename E> class NamedException : public LocalException {
     template <typename... Args>
     NamedException(E category, std::format_string<Args...> msg, Args&&... args)
         : m_category(category),
-          LocalException(WrapMessage(category, msg, args...)) {}
+          LocalException(
+              WrapMessage(category, msg, std::forward<Args>(args)...)) {}
 
     E Category() const noexcept { return m_category; }
 
@@ -58,7 +62,8 @@ template <typename E> class NamedException : public LocalException {
     static std::string WrapMessage(E category, std::format_string<Args...> msg,
                                    Args&&... args) {
         return std::format("{}. Additional information:\n{}",
-                           ToString(category), std::format(msg, args...));
+                           ToString(category),
+                           std::format(msg, std::forward<Args>(args)...));
     }
 
   private:
@@ -197,14 +202,20 @@ class IPv4 : public Endian<std::uint32_t> {
     static IPv4 FromBE(std::uint32_t ipv4) {
         return IPv4(endian_t::FromBE(ipv4));
     }
-    static IPv4 FromString(const char* ipv4) {
-        auto ip = std::uint32_t{};
-        if (inet_pton(AF_INET, ipv4, &ip) != 1) {
-            throw err::Error(err::ErrorCategory::ipv4,
-                             "Address {} cant be transformed to 32-bit integer",
-                             ipv4);
+    static IPv4 FromString(const char* target) {
+        auto hints = addrinfo{};
+        hints.ai_family = AF_INET;
+        addrinfo* res{};
+        auto err = getaddrinfo(target, nullptr, &hints, &res);
+        if (err != 0) {
+            throw err::Error(
+                err::ErrorCategory::ipv4, "Failed to resolve '{}'. Error: {}",
+                std::string(target), std::string(gai_strerror(err)));
         }
-        return IPv4(endian_t::FromBE(ip));
+        auto* addr = reinterpret_cast<struct sockaddr_in*>(res->ai_addr);
+        IPv4 resolved_ip = IPv4(endian_t::FromBE(addr->sin_addr.s_addr));
+        freeaddrinfo(res);
+        return resolved_ip;
     }
 
     std::string ToString() const {
@@ -367,24 +378,40 @@ class ICMPSocket : public ping::detail::Socket {
 
 class Pinger {
   public:
+    using clock_t = std::chrono::steady_clock;
+    using time_point_t = std::chrono::time_point<clock_t>;
+
     Pinger() = default;
 
-    int Ping(detail::IPv4 ip) {
-        auto seq = detail::Endian<uint16_t>::FromNative(1);
+    int Ping(detail::IPv4 ip, std::uint16_t seq_num) {
+        SendRequest(ip, seq_num);
+        return RecvReply();
+    }
+
+    clock_t::duration Duration() { return m_end_time - m_begin_time; }
+
+  protected:
+    void SendRequest(detail::IPv4 ip, std::uint16_t seq_num) {
+        auto seq = detail::Endian<uint16_t>::FromNative(seq_num);
         auto echo = detail::ICMPHeader::Echo(seq);
         auto addr = MakeSocketAddress(ip);
+
+        m_begin_time = clock_t::now();
         auto sended = m_socket.SendTo(&echo, sizeof(echo), 0, addr);
         if (sended <= 0) {
             throw ping::err::Error(ping::err::ErrorCategory::ping,
                                    "Sended number of bytes is <= 0");
         }
+    }
 
+    bool RecvReply() {
         char buf[1024];
 
         struct sockaddr_in sender;
         socklen_t sender_len = sizeof(sender);
 
         auto recved = m_socket.RecvFrom(buf, sizeof(buf), 0, (sockaddr&)sender);
+        m_end_time = clock_t::now();
 
         if (recved > 0) {
             struct iphdr* ip_hdr = reinterpret_cast<struct iphdr*>(buf);
@@ -393,7 +420,9 @@ class Pinger {
                 reinterpret_cast<struct icmphdr*>(buf + ip_header_len);
 
             if (icmp_reply->type == ICMP_ECHOREPLY &&
-                icmp_reply->un.echo.id == echo.ID().ToBE()) {
+                icmp_reply->un.echo.id ==
+                    detail::Endian<std::uint16_t>::FromNative(g_pid & 0xFFFF)
+                        .ToBE()) {
                 return true;
             }
         }
@@ -401,6 +430,9 @@ class Pinger {
     }
 
   private:
+    time_point_t m_begin_time;
+    time_point_t m_end_time;
+
     ICMPSocket m_socket;
 };
 
@@ -413,10 +445,13 @@ int main(int argc, const char** argv) {
     }
     std::string target = argv[1];
     auto app = ping::Pinger();
-    auto sts = app.Ping(ping::detail::IPv4::FromString(target.c_str()));
-    if (sts) {
-        std::cout << "Success! Received an Echo Reply.\n";
-    } else {
-        std::cout << "Failed. Request timed out or errored.\n";
+
+    while (true) {
+        auto sts = app.Ping(ping::detail::IPv4::FromString(target.c_str()));
+        if (sts) {
+            std::cout << "Success! Received an Echo Reply. Delta " << app.Duration() << "\n";
+        } else {
+            std::cout << "Failed. Request timed out or errored.\n";
+        }
     }
 }
